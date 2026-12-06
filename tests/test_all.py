@@ -627,5 +627,57 @@ class NumpyDemos(unittest.TestCase):
         self.assertTrue(result.stdout.strip())
 
 
+@unittest.skipUnless(importlib.util.find_spec("PIL") is not None, "Pillow is not installed")
+class JpegDctDemo(unittest.TestCase):
+    def make_cover(self, folder):
+        import random
+        from PIL import Image
+        rng = random.Random(3)
+        im = Image.new("RGB", (96, 96))
+        px = im.load()
+        for y in range(96):
+            for x in range(96):
+                px[x, y] = tuple(max(0, min(255, base + rng.randint(-25, 25)))
+                                 for base in (x * 2, y * 2, (x + y)))
+        path = os.path.join(folder, "cover.jpg")
+        im.save(path, "JPEG", quality=85)
+        return path
+
+    def test_embed_and_extract_round_trip(self):
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as d:
+            cover = self.make_cover(d)
+            stego = os.path.join(d, "stego.jpg")
+            result = run_script("jpeg_dct_demo.py", "embed", cover, stego, "meet at the old bridge", cwd=d)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            # The stego file keeps its length and still opens as an image.
+            self.assertEqual(os.path.getsize(cover), os.path.getsize(stego))
+            Image.open(stego).load()
+            result = run_script("jpeg_dct_demo.py", "extract", stego, cwd=d)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), "meet at the old bridge")
+
+    def test_extract_from_clean_image_finds_nothing(self):
+        with tempfile.TemporaryDirectory() as d:
+            cover = self.make_cover(d)
+            result = run_script("jpeg_dct_demo.py", "extract", cover, cwd=d)
+            self.assertEqual(result.returncode, 1)
+
+    def test_message_too_long_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            cover = self.make_cover(d)
+            result = run_script("jpeg_dct_demo.py", "embed", cover, os.path.join(d, "x.jpg"), "a" * 5000, cwd=d)
+            self.assertEqual(result.returncode, 1)
+            self.assertFalse(os.path.exists(os.path.join(d, "x.jpg")))
+
+    def test_non_jpeg_is_an_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "not.jpg")
+            with open(path, "wb") as f:
+                f.write(tiny_png())
+            result = run_script("jpeg_dct_demo.py", "info", path, cwd=d)
+            self.assertEqual(result.returncode, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -8,7 +8,7 @@ Every script is short enough to read in one sitting. Most use only the Python st
 
 You need Python 3.9 or newer, because `make_mystery.py` uses `random.randbytes`. There is nothing to install for most scripts.
 
-```
+```text
 python scripts/make_mystery.py
 python scripts/sigscan.py mystery.bin --min-bytes 3
 python scripts/carve_demo.py mystery.bin
@@ -19,28 +19,29 @@ Run those four commands in an empty folder. The first builds a practice file, an
 
 Two demos need extra packages:
 
-```
+```text
 pip install -r requirements.txt
 ```
 
 ## The scripts
 
-| Script | What it does | Article |
-| --- | --- | --- |
-| `scripts/make_mystery.py` | Builds `mystery.bin`, a small firmware-like blob with a PNG, a gzip stream, and a ZIP archive hidden between padding and random bytes. Running it twice gives identical bytes on the same machine, but other zlib builds can shift the offsets slightly. | [The Complete Guide to Binwalk](https://venatus.me/blog/binwalk-complete-guide/) |
-| `scripts/carve_demo.py` | Finds PNG, gzip, and ZIP data inside a file, works out where each one ends by walking its real structure, validates it, and carves it out. It tries every hit and skips chance matches and damaged files. | [The Complete Guide to Binwalk](https://venatus.me/blog/binwalk-complete-guide/) |
-| `scripts/entropy_profile.py` | Prints the Shannon entropy of every block of a file, with a text bar. An optional second argument sets the block size. | [The Complete Guide to Binwalk](https://venatus.me/blog/binwalk-complete-guide/) |
-| `scripts/sigscan.py` | Scans a file for the signatures in `data/file-signatures.json` at every offset. Written for this repository. | [File Signature Reference](https://venatus.me/file-signatures/) |
-| `scripts/trailing_bytes.py` | Reports bytes that sit after the logical end of a JPEG or PNG. Exits with code 1 when it finds any, and with code 2 when a file is unreadable or is not a whole JPEG or PNG, so it works in a pipeline. | [Insider Threats and Data Exfiltration](https://venatus.me/blog/insider-threats-and-data-exfiltration/) |
-| `scripts/evidence_log.py` | Records what you found in a form someone else can reproduce: timestamp, hashes, offsets. Needs `trailing_bytes.py` in the same folder. | [Steganography in the Courtroom](https://venatus.me/blog/steganography-in-the-courtroom/) |
-| `scripts/recompress_demo.py` | Hides bits in one color channel, then shows what survives a lossless save, a JPEG re-save, and a resize. Needs numpy and Pillow. | [How Platforms Detect Hidden Data at Scale](https://venatus.me/blog/how-platforms-detect-hidden-data-at-scale/) |
-| `scripts/toy_text_watermark.py` | A toy red and green list text watermark, for intuition only. Needs numpy. | [AI Content Watermarking, C2PA and SynthID](https://venatus.me/blog/ai-content-watermarking-c2pa-synthid/) |
+| Script                          | What it does                                                                                                                                                                                                                                             | Article                                                                                                         |
+| ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `scripts/make_mystery.py`       | Builds `mystery.bin`, a small firmware-like blob with a PNG, a gzip stream, and a ZIP archive hidden between padding and random bytes. Running it twice gives identical bytes on the same machine, but other zlib builds can shift the offsets slightly. | [The Complete Guide to Binwalk](https://venatus.me/blog/binwalk-complete-guide/)                                |
+| `scripts/carve_demo.py`         | Finds PNG, gzip, and ZIP data inside a file, works out where each one ends by walking its real structure, validates it, and carves it out. It tries every hit and skips chance matches and damaged files.                                                | [The Complete Guide to Binwalk](https://venatus.me/blog/binwalk-complete-guide/)                                |
+| `scripts/entropy_profile.py`    | Prints the Shannon entropy of every block of a file, with a text bar. An optional second argument sets the block size.                                                                                                                                   | [The Complete Guide to Binwalk](https://venatus.me/blog/binwalk-complete-guide/)                                |
+| `scripts/sigscan.py`            | Scans a file for the signatures in `data/file-signatures.json` at every offset. Written for this repository.                                                                                                                                             | [File Signature Reference](https://venatus.me/file-signatures/)                                                 |
+| `scripts/trailing_bytes.py`     | Reports bytes that sit after the logical end of a JPEG or PNG. Exits with code 1 when it finds any, and with code 2 when a file is unreadable or is not a whole JPEG or PNG, so it works in a pipeline.                                                  | [Insider Threats and Data Exfiltration](https://venatus.me/blog/insider-threats-and-data-exfiltration/)         |
+| `scripts/evidence_log.py`       | Records what you found in a form someone else can reproduce: timestamp, hashes, offsets. Needs `trailing_bytes.py` in the same folder.                                                                                                                   | [Steganography in the Courtroom](https://venatus.me/blog/steganography-in-the-courtroom/)                       |
+| `scripts/recompress_demo.py`    | Hides bits in one color channel, then shows what survives a lossless save, a JPEG re-save, and a resize. Needs numpy and Pillow.                                                                                                                         | [How Platforms Detect Hidden Data at Scale](https://venatus.me/blog/how-platforms-detect-hidden-data-at-scale/) |
+| `scripts/jpeg_dct_demo.py`      | Hides a short message in the lowest bit of JPEG DCT coefficients, reads it back, and prints a coefficient histogram that shows the telltale pattern. Baseline JPEG only. Standard library only; the tests use Pillow.                                    | [JPEG Steganography](https://venatus.me/blog/jpeg-steganography-dct-jsteg-f5/)                                  |
+| `scripts/toy_text_watermark.py` | A toy red and green list text watermark, for intuition only. Needs numpy.                                                                                                                                                                                | [AI Content Watermarking, C2PA and SynthID](https://venatus.me/blog/ai-content-watermarking-c2pa-synthid/)      |
 
 ## Scanning for file signatures
 
 `sigscan.py` looks for every signature at every offset. It is a quick way to see what might be hiding inside an unknown file.
 
-```
+```bash
 python scripts/sigscan.py mystery.bin --min-bytes 3
 ```
 
@@ -70,7 +71,7 @@ The same data is available as [JSON](https://venatus.me/data/file-signatures.jso
 
 ## Tests
 
-```
+```bash
 python -m unittest discover -s tests -v
 ```
 
@@ -90,4 +91,4 @@ Please [open an issue](https://github.com/powergr/venatus-feedback/issues). Tell
 
 The code is released under the MIT License, and the full text is in the `LICENSE` file.
 
-The dataset in `data/` is released under the [Creative Commons Attribution 4.0 license](https://creativecommons.org/licenses/by/4.0/). Please credit "Venatus, File Signature Reference, https://venatus.me/file-signatures/" when you reuse it.
+The dataset in `data/` is released under the [Creative Commons Attribution 4.0 license](https://creativecommons.org/licenses/by/4.0/). Please credit "[Venatus, File Signature Reference](https://venatus.me/file-signatures/)" when you reuse it.
