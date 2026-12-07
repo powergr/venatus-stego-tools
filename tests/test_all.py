@@ -3,7 +3,7 @@
 Run from the repository root:
     python -m unittest discover -s tests -v
 
-Standard library only. The two numpy demos are skipped when numpy and Pillow are not installed.
+Standard library only. Tests for scripts that need numpy, Pillow or z3 are skipped when those are not installed.
 Sample files are built in a temporary folder, so nothing is written into the repository.
 """
 import bz2
@@ -677,6 +677,101 @@ class JpegDctDemo(unittest.TestCase):
                 f.write(tiny_png())
             result = run_script("jpeg_dct_demo.py", "info", path, cwd=d)
             self.assertEqual(result.returncode, 2)
+
+
+@unittest.skipUnless(have_numpy_and_pillow(), "numpy and Pillow are not installed")
+class AudioCodes(unittest.TestCase):
+    """morse.py, dtmf.py and sstv.py, each reading audio that it made itself."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = self.tmp.name
+        self.addCleanup(self.tmp.cleanup)
+
+    def ok(self, *command):
+        result = run_script(*command, cwd=self.dir)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.strip().splitlines()
+
+    def test_morse_round_trip_including_words_with_only_dashes(self):
+        for text in ("MEET AT DAWN", "TOM", "MOTTO", "E"):
+            with self.subTest(text=text):
+                self.ok("morse.py", "make", text, "m.wav", "20")
+                self.assertEqual(self.ok("morse.py", "read", "m.wav")[-1], text)
+
+    def test_morse_uses_the_requested_tone(self):
+        self.ok("morse.py", "make", "SOS", "m.wav", "25", "700")
+        first, last = self.ok("morse.py", "read", "m.wav")
+        self.assertIn("tone 700 Hz", first)
+        self.assertEqual(last, "SOS")
+
+    def test_dtmf_reads_all_sixteen_keys(self):
+        keys = "1234567890*#ABCD"
+        self.ok("dtmf.py", "make", keys, "k.wav")
+        self.assertEqual(self.ok("dtmf.py", "read", "k.wav"), [keys])
+
+    def test_readers_refuse_stereo(self):
+        with wave.open(os.path.join(self.dir, "stereo.wav"), "wb") as w:
+            w.setnchannels(2)
+            w.setsampwidth(2)
+            w.setframerate(8000)
+            w.writeframes(b"\x00" * 3200)
+        for command in (("morse.py", "read", "stereo.wav"), ("dtmf.py", "read", "stereo.wav"),
+                        ("sstv.py", "decode", "stereo.wav", "out.png")):
+            with self.subTest(script=command[0]):
+                result = run_script(*command, cwd=self.dir)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("mono 16-bit", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+
+    def test_sstv_round_trip_after_silence_and_slant_correction(self):
+        import numpy as np
+        from PIL import Image
+        colors = [(255, 255, 255), (255, 255, 0), (0, 255, 255), (0, 255, 0), (255, 0, 255), (255, 0, 0)]
+        card = Image.new("RGB", (320, 256))
+        for i, color in enumerate(colors):
+            card.paste(color, (i * 320 // 6, 0, (i + 1) * 320 // 6, 256))
+        card.save(os.path.join(self.dir, "card.png"))
+        self.ok("sstv.py", "encode", "card.png", "s.wav")
+
+        with wave.open(os.path.join(self.dir, "s.wav")) as w:
+            rate = w.getframerate()
+            x = np.frombuffer(w.readframes(w.getnframes()), dtype="<i2")
+
+        def save(name, samples):
+            with wave.open(os.path.join(self.dir, name), "wb") as w:
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(rate)
+                w.writeframes(np.asarray(samples).astype("<i2").tobytes())
+
+        save("late.wav", np.concatenate([np.zeros(rate), x]))  # one second of silence first
+        save("fast.wav", np.interp(np.arange(0, len(x) - 1, 1.001), np.arange(len(x)), x))  # 0.1% fast
+
+        def difference(*command):
+            self.ok("sstv.py", "decode", *command)
+            with Image.open(os.path.join(self.dir, command[1])) as out:
+                return np.abs(np.asarray(out, float) - np.asarray(card, float)).mean()
+
+        self.assertLess(difference("late.wav", "late.png"), 3)
+        self.assertGreater(difference("fast.wav", "slanted.png"), 20)
+        self.assertLess(difference("fast.wav", "fixed.png", "fix"), 5)
+
+
+class Crackme(unittest.TestCase):
+    def test_demo_accepts_only_the_right_key(self):
+        mod = load_module("crackme_demo")
+        self.assertTrue(mod.check("z3_does_the_math"))
+        for wrong in ("z3_does_the_mat", "z3_does_the_matH", "Z3_does_the_math", ""):
+            with self.subTest(key=wrong):
+                self.assertFalse(mod.check(wrong))
+
+    @unittest.skipUnless(importlib.util.find_spec("z3") is not None, "z3-solver is not installed")
+    def test_solver_finds_exactly_one_key(self):
+        with tempfile.TemporaryDirectory() as d:
+            result = run_script("crackme_solve.py", cwd=d)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ["z3_does_the_math -> accepted", "answers found: 1", "last result: unsat"])
 
 
 if __name__ == "__main__":

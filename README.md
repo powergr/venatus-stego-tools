@@ -17,7 +17,7 @@ python scripts/entropy_profile.py mystery.bin 512
 
 Run those four commands in an empty folder. The first builds a practice file, and the other three analyze it. The scripts write their output files into the current folder, so use a scratch folder.
 
-Two demos need extra packages:
+Some scripts need extra packages:
 
 ```text
 pip install -r requirements.txt
@@ -36,6 +36,11 @@ pip install -r requirements.txt
 | `scripts/recompress_demo.py`    | Hides bits in one color channel, then shows what survives a lossless save, a JPEG re-save, and a resize. Needs numpy and Pillow.                                                                                                                         | [How Platforms Detect Hidden Data at Scale](https://venatus.me/blog/how-platforms-detect-hidden-data-at-scale/) |
 | `scripts/jpeg_dct_demo.py`      | Hides a short message in the lowest bit of JPEG DCT coefficients, reads it back, and prints a coefficient histogram that shows the telltale pattern. Baseline JPEG only. Standard library only; the tests use Pillow.                                    | [JPEG Steganography](https://venatus.me/blog/jpeg-steganography-dct-jsteg-f5/)                                  |
 | `scripts/toy_text_watermark.py` | A toy red and green list text watermark, for intuition only. Needs numpy.                                                                                                                                                                                | [AI Content Watermarking, C2PA and SynthID](https://venatus.me/blog/ai-content-watermarking-c2pa-synthid/)      |
+| `scripts/morse.py` | Makes Morse code audio and reads it back, working out the sending speed. Needs numpy. | [SSTV, Morse and DTMF](https://venatus.me/blog/sstv-morse-dtmf-data-you-can-hear/) |
+| `scripts/dtmf.py` | Makes telephone keypad tones and reads them back. Needs numpy. | [SSTV, Morse and DTMF](https://venatus.me/blog/sstv-morse-dtmf-data-you-can-hear/) |
+| `scripts/sstv.py` | A teaching encoder and decoder for the Martin M1 SSTV mode, with optional slant correction. Not tested against other SSTV software. Needs numpy and Pillow. | [SSTV, Morse and DTMF](https://venatus.me/blog/sstv-morse-dtmf-data-you-can-hear/) |
+| `scripts/crackme_demo.py` | A small practice crackme that checks a made-up 16-character key. Standard library only. | [Solving CTF Crackmes With z3](https://venatus.me/blog/solving-ctf-crackmes-with-z3/) |
+| `scripts/crackme_solve.py` | Solves the practice crackme and checks that the answer is the only one. Needs z3-solver. | [Solving CTF Crackmes With z3](https://venatus.me/blog/solving-ctf-crackmes-with-z3/) |
 
 ## Scanning for file signatures
 
@@ -75,9 +80,9 @@ The same data is available as [JSON](https://venatus.me/data/file-signatures.jso
 python -m unittest discover -s tests -v
 ```
 
-The tests build real sample files with the standard library, then check that `sigscan.py` names each one correctly. They also check the dataset for malformed entries, rebuild `mystery.bin` twice to confirm it is reproducible, and run every script. The two numpy demos are skipped when numpy and Pillow are missing. Nothing is written into the repository.
+The tests build real sample files with the standard library, then check that `sigscan.py` names each one correctly. They also check the dataset for malformed entries, rebuild `mystery.bin` twice to confirm it is reproducible, and run every script. Tests that need numpy, Pillow, or z3 are skipped when those are missing. Nothing is written into the repository.
 
-The scripts and tests passed on Python 3.15.2 with numpy 2.5.5 and Pillow 13.0.0, on Windows 11.
+The scripts and tests passed on Python 3.15.2 with numpy 2.5.5, Pillow 13.0.0, and z3-solver 5.4.2, on Windows 11.
 
 ## Safety
 

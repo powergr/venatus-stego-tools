@@ -1,3 +1,5 @@
-# Only recompress_demo.py and toy_text_watermark.py need these. Everything else uses the standard library.
+# Needed by recompress_demo.py, toy_text_watermark.py, morse.py, dtmf.py and sstv.py (Pillow for the first and last).
+# crackme_solve.py needs z3-solver. Everything else uses the standard library.
 numpy>=1.24
 Pillow>=10.0
+z3-solver>=4.13
