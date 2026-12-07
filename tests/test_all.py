@@ -774,5 +774,87 @@ class Crackme(unittest.TestCase):
         self.assertEqual(result.stdout.splitlines(), ["z3_does_the_math -> accepted", "answers found: 1", "last result: unsat"])
 
 
+class EnigmaSimulator(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.m = load_module("enigma")
+        cls.order = ("I", "II", "III")
+
+    def test_published_values(self):
+        self.assertEqual(self.m.encrypt("AAAAA", self.order), "BDZGO")
+        self.assertEqual(self.m.encrypt("AAAAA", self.order, "AAA", "BBB"), "EWTYX")
+
+    def test_double_step(self):
+        window = (0, 3, 20)  # ADU
+        seen = []
+        for _ in range(4):
+            window = self.m.step(self.order, window)
+            seen.append("".join(chr(65 + v) for v in window))
+        self.assertEqual(seen, ["ADV", "AEW", "BFX", "BFY"])
+
+    def test_decryption_is_the_same_operation_and_no_letter_maps_to_itself(self):
+        plain = "THEQUICKBROWNFOXJUMPSOVERTHELAZYDOG" * 5
+        settings = (("V", "II", "IV"), "QRS", "DKX", "AB CD EF GH IJ")
+        cipher = self.m.encrypt(plain, *settings)
+        self.assertEqual(self.m.encrypt(cipher, *settings), plain)
+        self.assertTrue(all(a != b for a, b in zip(plain, cipher)))
+
+    def test_crib_positions_and_search(self):
+        self.assertEqual(self.m.crib_positions("KXAQT", "CAT"), [0])
+        cipher = self.m.encrypt("WEATHERREPORT", self.order, "AAF")
+        self.assertEqual(list(self.m.search(cipher, "WEATHERREPORT", 0, [self.order])), [(self.order, "AAF")])
+
+    def test_bad_plugboards_are_refused_and_case_does_not_matter(self):
+        for plugs in ("AB AC", "AA", "ABC", "A1"):
+            with self.subTest(plugs=plugs), self.assertRaises(ValueError):
+                self.m.encrypt("HELLO", self.order, plugs=plugs)
+        self.assertEqual(self.m.encrypt("ABCD", self.order, plugs="ab cd"),
+                         self.m.encrypt("ABCD", self.order, plugs="AB CD"))
+
+    def test_search_uses_known_rings_and_plugs(self):
+        cipher = self.m.encrypt("WEATHERREPORT", self.order, "AAF", "BCD", "ER")
+        hits = list(self.m.search(cipher, "WEATHERREPORT", 0, [self.order], rings="BCD", plugs="ER"))
+        self.assertEqual(hits, [(self.order, "AAF")])
+
+
+class HillCipher(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.m = load_module("hill")
+
+    def test_textbook_value_and_round_trip(self):
+        key = (3, 3, 2, 5)
+        self.assertEqual(self.m.apply(key, "HELP"), "HIAT")
+        self.assertEqual(self.m.apply(self.m.inverse(key), "HIAT"), "HELP")
+
+    def test_a_key_without_an_inverse_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "no inverse"):
+            self.m.inverse((2, 4, 6, 8))
+
+    def test_known_text(self):
+        key = (7, 8, 11, 11)
+        self.assertEqual(self.m.keys_from_known_text("THEL", self.m.apply(key, "THEL")), [key])
+        self.assertEqual(len(self.m.keys_from_known_text("MEET", self.m.apply(key, "MEET"))), 2)
+
+    def test_a_spare_known_letter_is_ignored_not_padded(self):
+        key = (7, 8, 11, 11)
+        cipher = self.m.apply(key, "THEL")
+        self.assertIn(key, self.m.keys_from_known_text("THE", cipher))
+        self.assertIn(key, self.m.keys_from_known_text("THE", cipher[:3]))
+        with self.assertRaises(ValueError):
+            self.m.keys_from_known_text("T", cipher)
+
+    def test_ciphertext_only_attack(self):
+        plain = ("THELIGHTHOUSEKEEPERWROTEINTHELOGEVERYEVENINGHENOTEDTHEWINDTHEHEIGHTOFTHEWAVESAND"
+                 "THENAMESOFTHESHIPSTHATPASSEDTHEPOINT")
+        key = (7, 8, 11, 11)
+        self.assertEqual(self.m.crack(self.m.apply(key, plain))[0], key)
+
+    def test_command_line(self):
+        with tempfile.TemporaryDirectory() as d:
+            result = run_script("hill.py", "encrypt", "3", "3", "2", "5", "HELP", cwd=d)
+        self.assertEqual(result.stdout.strip(), "HIAT")
+
+
 if __name__ == "__main__":
     unittest.main()
