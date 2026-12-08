@@ -19,7 +19,8 @@ PATTERNS = np.array([
 
 def load_bits(path):
     """Read a picture as 1 (white) and 0 (black). Transparent counts as white."""
-    image = Image.open(path).convert("RGBA")
+    with Image.open(path) as opened:
+        image = opened.convert("RGBA")
     paper = Image.new("RGBA", image.size, "white")
     flat = Image.alpha_composite(paper, image)
     colours = np.array(flat.convert("RGB"))
@@ -42,7 +43,9 @@ def random_bits(shape):
     return np.unpackbits(raw)[:count].reshape(shape)
 
 
-def same_size(pictures):
+def check_shares(pictures):
+    if len(pictures) < 2:
+        raise ValueError("give at least 2 shares")
     if len({picture.shape for picture in pictures}) != 1:
         sizes = ", ".join(f"{p.shape[1]}x{p.shape[0]}" for p in pictures)
         raise ValueError(f"the pictures differ in size: {sizes}")
@@ -58,7 +61,7 @@ def split(secret, count=2):
 
 
 def combine(shares):
-    same_size(shares)
+    check_shares(shares)
     return reduce(np.bitwise_xor, shares)
 
 
@@ -78,7 +81,7 @@ def visual(secret):
 
 def stack(shares):
     """What your eye sees with printed transparencies: ink from either one."""
-    same_size(shares)
+    check_shares(shares)
     return reduce(np.bitwise_and, shares)
 
 
@@ -91,6 +94,8 @@ def blocks(bits):
 
 def inspect(bits):
     counts = blocks(bits)
+    if not counts.size:
+        raise ValueError("a picture must be at least 2x2 to inspect")
     return {
         "size": f"{bits.shape[1]}x{bits.shape[0]}",
         "white": float(bits.mean()),
@@ -123,8 +128,6 @@ def main(argv=None):
                 save_bits(share, name)
                 print("wrote", name)
         elif args.command in ("combine", "stack"):
-            if len(args.shares) < 2:
-                raise ValueError("give at least 2 shares")
             action = combine if args.command == "combine" else stack
             save_bits(action([load_bits(path) for path in args.shares]), args.out)
             print("wrote", args.out)

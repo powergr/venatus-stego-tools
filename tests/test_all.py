@@ -893,6 +893,14 @@ class SharesTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.m.combine([self.secret(), self.secret()[:, 1:]])
 
+    def test_too_few_shares_and_tiny_pictures_are_errors(self):
+        for action in (self.m.combine, self.m.stack):
+            for pictures in ([], [self.secret()]):
+                with self.assertRaisesRegex(ValueError, "at least 2 shares"):
+                    action(pictures)
+        with self.assertRaisesRegex(ValueError, "at least 2x2"):
+            self.m.inspect(self.secret()[:1])
+
     def test_transparent_counts_as_white_and_jpeg_is_refused(self):
         from PIL import Image
         with tempfile.TemporaryDirectory() as d:
@@ -921,6 +929,55 @@ class SharesTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertTrue(self.np.array_equal(self.m.load_bits(os.path.join(d, "out.png")), self.secret()))
             self.assertNotEqual(run_script("shares.py", "combine", "secret.png", cwd=d).returncode, 0)
+
+
+class WebScanTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.m = load_module("webscan")
+
+    def values(self, text, suffix=".html"):
+        return [value for _, _, value in self.m.scan_text(text, suffix)]
+
+    def test_practice_files_give_every_word_but_the_white_one(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(run_script("make_webdemo.py", cwd=d).returncode, 0)
+            result = run_script("webscan.py", "page.html", "logo.svg", cwd=d)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        words = ["LANTERN", "COPPER", "MARBLE", "THISTLE", "QUARRY", "FERN",
+                 "BEACON", "PEBBLE", "WALNUT", "GINGER", "HAZEL"]
+        for word in words:
+            self.assertIn(word, result.stdout)
+        self.assertNotIn("ORCHARD", result.stdout)
+
+    def test_hiding_rules_match_whole_property_names_and_values(self):
+        for css in ("opacity: 0.5", "stroke-opacity: 0", "font-size: 0.8em", "margin-left: -4px"):
+            self.assertEqual(self.m.hiding_reasons(css), [], css)
+        for css in ("opacity:0", "fill-opacity: 0.0", "font-size: 0px", "text-indent: -9999px"):
+            self.assertEqual(len(self.m.hiding_reasons(css)), 1, css)
+
+    def test_line_numbers(self):
+        page = "<p>a</p>\n<style>\n/* one */\n.x{display:none}\n</style>\n<script>\n  // two\n</script>\n"
+        self.assertEqual([item[0] for item in self.m.scan_text(page, ".html")], [3, 4, 7])
+
+    def test_data_uris_in_attributes_and_styles(self):
+        uri = "data:text/plain;base64,aGlkZGVuIHdvcmQ="
+        self.assertIn("hidden word", self.values('<img src="%s">' % uri))
+        self.assertIn("hidden word", self.values('<p style="background:url(%s)">x</p>' % uri))
+        self.assertIn("hidden word", self.values('a{background:url("%s")}' % uri, ".css"))
+
+    def test_broken_input_does_not_crash(self):
+        for text in ("<!--", "/*", "<svg viewBox='x'><text x='a'>t", "</p></p>", "<style>a{", "\x00\x1b[2J"):
+            for suffix in (".html", ".svg", ".css"):
+                self.m.scan_text(text, suffix)
+
+    def test_control_characters_are_escaped_on_output(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "x.html"), "wb") as handle:
+                handle.write(b"<!-- \x1b[2Jclear -->")
+            result = run_script("webscan.py", "x.html", cwd=d)
+        self.assertNotIn("\x1b", result.stdout)
+        self.assertIn("clear", result.stdout)
 
 
 if __name__ == "__main__":
