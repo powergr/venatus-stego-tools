@@ -856,5 +856,72 @@ class HillCipher(unittest.TestCase):
         self.assertEqual(result.stdout.strip(), "HIAT")
 
 
+@unittest.skipUnless(have_numpy_and_pillow(), "needs numpy and Pillow")
+class SharesTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import numpy
+        cls.np = numpy
+        cls.m = load_module("shares")
+
+    def secret(self):
+        bits = self.np.ones((20, 30), dtype=self.np.uint8)
+        bits[5:15, 8:22] = 0
+        return bits
+
+    def test_xor_shares_need_every_piece(self):
+        for count in (2, 3, 5):
+            made = self.m.split(self.secret(), count)
+            self.assertEqual(len(made), count)
+            self.assertTrue(self.np.array_equal(self.m.combine(made), self.secret()))
+            self.assertFalse(self.np.array_equal(self.m.combine(made[:-1]) if count > 2 else made[0], self.secret()))
+        with self.assertRaises(ValueError):
+            self.m.split(self.secret(), 1)
+
+    def test_visual_shares_stack_and_xor(self):
+        secret = self.secret()
+        first, second = self.m.visual(secret)
+        self.assertEqual(first.shape, (40, 60))
+        self.assertTrue((self.m.blocks(first) == 2).all())
+        self.assertTrue((self.m.blocks(second) == 2).all())
+        counts = self.m.blocks(self.m.stack([first, second]))
+        self.assertTrue(self.np.array_equal(counts, secret * 2))
+        big = self.np.repeat(self.np.repeat(secret, 2, 0), 2, 1)
+        self.assertTrue(self.np.array_equal(first ^ second, 1 - big))
+
+    def test_sizes_must_match(self):
+        with self.assertRaises(ValueError):
+            self.m.combine([self.secret(), self.secret()[:, 1:]])
+
+    def test_transparent_counts_as_white_and_jpeg_is_refused(self):
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "clear.png")
+            Image.new("RGBA", (3, 2), (0, 0, 0, 0)).save(path)
+            self.assertTrue(self.m.load_bits(path).all())
+            with self.assertRaises(ValueError):
+                self.m.save_bits(self.secret(), os.path.join(d, "share.jpg"))
+
+    def test_grey_or_colour_input_warns(self):
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as d:
+            self.m.save_bits(self.secret(), os.path.join(d, "plain.png"))
+            Image.new("RGB", (30, 20), (255, 0, 0)).save(os.path.join(d, "red.png"))
+            clean = run_script("shares.py", "inspect", "plain.png", cwd=d)
+            self.assertEqual(clean.stderr, "")
+            red = run_script("shares.py", "inspect", "red.png", cwd=d)
+            self.assertEqual(red.returncode, 0)
+            self.assertIn("warning: red.png", red.stderr)
+
+    def test_command_line_round_trip(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.m.save_bits(self.secret(), os.path.join(d, "secret.png"))
+            self.assertEqual(run_script("shares.py", "split", "secret.png", cwd=d).returncode, 0)
+            result = run_script("shares.py", "combine", "split_share1.png", "split_share2.png", "-o", "out.png", cwd=d)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(self.np.array_equal(self.m.load_bits(os.path.join(d, "out.png")), self.secret()))
+            self.assertNotEqual(run_script("shares.py", "combine", "secret.png", cwd=d).returncode, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
