@@ -1162,5 +1162,123 @@ class AvDemoTests(unittest.TestCase):
                 self.m.build("never_written.mkv")
 
 
+@unittest.skipUnless(have_numpy_and_pillow(), "needs numpy and Pillow")
+class ImageRecipeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.demo = load_module("make_img_demo")
+        cls.rec = load_module("imgrecipes")
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.demo.build(cls.tmp.name)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def path(self, name):
+        return os.path.join(self.tmp.name, name)
+
+    def test_demo_images_are_reproducible(self):
+        with tempfile.TemporaryDirectory() as other:
+            self.demo.build(other)
+            for name in ("lsb_demo.png", "faint.png", "before.png", "after.png", "anim.gif"):
+                with open(self.path(name), "rb") as a, open(os.path.join(other, name), "rb") as b:
+                    self.assertEqual(a.read(), b.read(), name)
+
+    def test_lsb_recipe_reads_the_message_back(self):
+        from PIL import Image
+        import numpy as np
+        arr, names = self.rec.to_array(Image.open(self.path("lsb_demo.png")))
+        data = self.rec.extract_bits(arr, names, "RGB", 1)
+        self.assertTrue(data.startswith(self.demo.MESSAGE.encode("ascii") + b"\x00"))
+
+    def test_wrong_channel_order_does_not_read_the_message(self):
+        from PIL import Image
+        arr, names = self.rec.to_array(Image.open(self.path("lsb_demo.png")))
+        data = self.rec.extract_bits(arr, names, "BGR", 1)
+        self.assertNotIn(b"Practice memo", data)
+
+    def test_faint_text_is_nearly_invisible_until_stretched(self):
+        import numpy as np
+        from PIL import Image
+        raw = np.asarray(Image.open(self.path("faint.png")))
+        self.assertLessEqual(int(raw.max()) - int(raw.min()), 5)
+        out = self.path("stretched.png")
+        self.rec.cmd_stretch(argparse_ns(image=self.path("faint.png"), out=out, equalize=False))
+        stretched = np.asarray(Image.open(out))
+        self.assertEqual((int(stretched.min()), int(stretched.max())), (0, 255))
+
+    def test_diff_finds_the_changed_patch(self):
+        out = self.path("diff.png")
+        result = run_script("imgrecipes.py", "diff", self.path("before.png"), self.path("after.png"), out,
+                            cwd=self.tmp.name)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("160 pixels differ, largest change 2", result.stdout)
+        self.assertIn("x 70 to 89, y 40 to 47", result.stdout)
+
+    def test_diff_of_identical_images(self):
+        result = run_script("imgrecipes.py", "diff", self.path("before.png"), self.path("before.png"),
+                            self.path("none.png"), cwd=self.tmp.name)
+        self.assertIn("identical pixels", result.stdout)
+
+    def test_diff_rejects_different_sizes(self):
+        result = run_script("imgrecipes.py", "diff", self.path("before.png"), self.path("lsb_demo.png"),
+                            self.path("x.png"), cwd=self.tmp.name)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("differ in size", result.stderr)
+
+    def test_frames_reports_a_repeated_frame(self):
+        out = os.path.join(self.tmp.name, "frames")
+        result = run_script("imgrecipes.py", "frames", self.path("anim.gif"), out, cwd=self.tmp.name)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("same pixels as frame 0", result.stdout)
+        self.assertEqual(len(os.listdir(out)), 4)
+
+    def test_planes_validates_bit_numbers(self):
+        result = run_script("imgrecipes.py", "planes", self.path("lsb_demo.png"), "--bits", "9",
+                            cwd=self.tmp.name)
+        self.assertEqual(result.returncode, 2)
+
+    def test_missing_file_is_a_clean_error(self):
+        result = run_script("imgrecipes.py", "info", self.path("missing.png"), cwd=self.tmp.name)
+        self.assertEqual(result.returncode, 2)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_unknown_channel_is_a_clean_error(self):
+        result = run_script("imgrecipes.py", "lsb", self.path("lsb_demo.png"), "--channels", "A",
+                            cwd=self.tmp.name)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("no channel A", result.stderr)
+
+
+@unittest.skipUnless(importlib.util.find_spec("PIL") is not None, "Pillow is not installed")
+class ToolsCoverTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.m = load_module("make_tools_cover")
+
+    def test_png_and_bmp_are_reproducible(self):
+        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+            self.m.build(a)
+            self.m.build(b)
+            for name in ("cover.png", "cover.bmp", "secret.txt"):
+                with open(os.path.join(a, name), "rb") as x, open(os.path.join(b, name), "rb") as y:
+                    self.assertEqual(x.read(), y.read(), name)
+
+    def test_message_is_69_bytes_and_images_are_400_by_300(self):
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as d:
+            self.m.build(d)
+            with open(os.path.join(d, "secret.txt"), "rb") as handle:
+                self.assertEqual(len(handle.read()), 69)
+            for name in ("cover.png", "cover.bmp", "cover.jpg"):
+                self.assertEqual(Image.open(os.path.join(d, name)).size, (400, 300), name)
+
+
+def argparse_ns(**kwargs):
+    import argparse
+    return argparse.Namespace(**kwargs)
+
+
 if __name__ == "__main__":
     unittest.main()
