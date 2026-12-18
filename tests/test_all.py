@@ -1275,6 +1275,301 @@ class ToolsCoverTests(unittest.TestCase):
                 self.assertEqual(Image.open(os.path.join(d, name)).size, (400, 300), name)
 
 
+@unittest.skipUnless(have_numpy_and_pillow(), "needs numpy and Pillow")
+class LsbLabTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import numpy as np
+        cls.np = np
+        cls.m = load_module("lsb_lab")
+        cover = load_module("make_tools_cover").cover()
+        cls.cover = np.asarray(cover).reshape(-1).copy()
+
+    def test_chi_square_tail_matches_published_values(self):
+        self.assertAlmostEqual(self.m.chi2_sf(18.307, 10), 0.05, places=3)
+        self.assertAlmostEqual(self.m.chi2_sf(3.841, 1), 0.05, places=3)
+        self.assertAlmostEqual(self.m.chi2_sf(124.342, 100), 0.05, places=3)
+        self.assertEqual(self.m.chi2_sf(0, 5), 1.0)
+
+    def test_capacity(self):
+        self.assertEqual(self.m.capacity_bytes(360000), 44996)
+        self.assertEqual(self.m.capacity_bytes(16), 0)
+
+    def test_round_trip_in_every_mode_and_method(self):
+        msg = b"Practice note: meet at the pier."
+        for mode in ("sequential", "keyed"):
+            for method in ("replace", "match"):
+                out = self.m.embed_message(self.cover, msg, mode, method, key=7)
+                self.assertEqual(self.m.extract_message(out, mode, key=7), msg, (mode, method))
+
+    def test_replace_changes_only_the_lowest_bit(self):
+        out = self.m.embed_message(self.cover, b"x" * 500, "sequential", "replace")
+        self.assertTrue(((out ^ self.cover) <= 1).all())
+
+    def test_matching_changes_by_at_most_one_and_stays_in_range(self):
+        values = self.np.array([0, 255] * 200, dtype=self.np.uint8)
+        out = self.m.embed_message(values, b"\x55" * 30, "keyed", "match", key=3)
+        self.assertTrue((self.np.abs(out.astype(int) - values.astype(int)) <= 1).all())
+        self.assertEqual(self.m.extract_message(out, "keyed", key=3), b"\x55" * 30)
+
+    def test_sequential_touches_only_the_prefix(self):
+        out = self.m.embed_message(self.cover, b"hi", "sequential", "replace")
+        self.assertTrue((out[48:] == self.cover[48:]).all())
+
+    def test_wrong_key_does_not_read_the_message(self):
+        out = self.m.embed_message(self.cover, b"secret practice text", "keyed", "replace", key=1)
+        with self.assertRaises(ValueError):
+            self.m.extract_message(out, "keyed", key=2)
+
+    def test_too_long_message_is_refused(self):
+        with self.assertRaises(ValueError):
+            self.m.embed_message(self.cover, b"x" * 45000, "sequential", "replace")
+
+    def test_full_replacement_scores_near_one_and_clean_cover_does_not(self):
+        clean = self.m.pairs_test(self.cover)[0]
+        rng = self.np.random.default_rng(0)
+        msg = bytes(rng.integers(0, 256, self.m.capacity_bytes(len(self.cover)), dtype=self.np.uint8))
+        full = self.m.pairs_test(self.m.embed_message(self.cover, msg, "sequential", "replace"))[0]
+        self.assertLess(clean, 0.01)
+        self.assertGreater(full, 0.99)
+
+    def test_matching_evades_the_whole_picture_pair_test(self):
+        rng = self.np.random.default_rng(0)
+        msg = bytes(rng.integers(0, 256, self.m.capacity_bytes(len(self.cover)), dtype=self.np.uint8))
+        out = self.m.embed_message(self.cover, msg, "keyed", "match", key=1)
+        self.assertLess(self.m.pairs_test(out)[0], 0.5)
+
+    def test_window_scan_finds_a_half_filled_picture(self):
+        rng = self.np.random.default_rng(0)
+        msg = bytes(rng.integers(0, 256, self.m.capacity_bytes(len(self.cover)) // 2, dtype=self.np.uint8))
+        out = self.m.embed_message(self.cover, msg, "sequential", "replace")
+        scores = [score for _, score in self.m.window_scan(out, 30000)]
+        self.assertTrue(all(score > 0.99 for score in scores[:5]))
+        clean = [score for _, score in self.m.window_scan(self.cover, 30000)]
+        self.assertTrue(all(score < 0.99 for score in clean))
+
+    def test_cli_round_trip_and_clean_errors(self):
+        with tempfile.TemporaryDirectory() as d:
+            from PIL import Image
+            Image.fromarray(self.cover.reshape(300, 400, 3)).save(os.path.join(d, "c.png"))
+            r = run_script("lsb_lab.py", "embed", "c.png", "hello there", "s.png", "--mode", "keyed", "--key", "4", cwd=d)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            r = run_script("lsb_lab.py", "extract", "s.png", "--mode", "keyed", "--key", "4", cwd=d)
+            self.assertEqual(r.stdout.strip(), "hello there")
+            r = run_script("lsb_lab.py", "extract", "s.png", "--mode", "keyed", "--key", "5", cwd=d)
+            self.assertEqual(r.returncode, 1)
+            self.assertNotIn("Traceback", r.stderr)
+            r = run_script("lsb_lab.py", "embed", "c.png", "x", "out.jpg", cwd=d)
+            self.assertEqual(r.returncode, 2)
+            r = run_script("lsb_lab.py", "detect", "missing.png", cwd=d)
+            self.assertEqual(r.returncode, 2)
+
+
+class PngChunkTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.demo = load_module("make_png_demo")
+        cls.tool = load_module("pngchunks")
+        cls.data = cls.demo.build()
+
+    def run_tool(self, data, *args):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "t.png"), "wb") as handle:
+                handle.write(data)
+            return run_script("pngchunks.py", "t.png", *args, cwd=d)
+
+    def test_demo_is_reproducible(self):
+        self.assertEqual(self.demo.build(), self.demo.build())
+
+    def test_demo_chunk_order_and_crcs(self):
+        chunks, end = self.tool.parse(self.data)
+        self.assertEqual([c["type"] for c in chunks],
+                         ["IHDR", "gAMA", "sRGB", "pHYs", "tIME", "tEXt", "zTXt", "iTXt", "IDAT", "IEND"])
+        self.assertTrue(all(c["crc_ok"] for c in chunks))
+        self.assertEqual(end, len(self.data))
+        self.assertEqual(self.tool.check_order(chunks), [])
+
+    def test_iend_crc_is_the_well_known_constant(self):
+        self.assertEqual(zlib.crc32(b"IEND") & 0xFFFFFFFF, 0xAE426082)
+        self.assertTrue(self.data.endswith(bytes.fromhex("0000000049454e44ae426082")))
+
+    def test_descriptions_decode_the_standard_chunks(self):
+        chunks, _ = self.tool.parse(self.data)
+        text = {c["type"]: self.tool.describe(c) for c in chunks}
+        self.assertEqual(text["IHDR"], "64 x 40, 8-bit RGB, not interlaced")
+        self.assertEqual(text["pHYs"], "2835 x 2835 per metre")
+        self.assertEqual(text["tIME"], "2026-12-16 09:30:00")
+        self.assertEqual(text["tEXt"], "Title = Chunk demo")
+        self.assertIn("Compressed text lives here.", text["zTXt"])
+        self.assertIn("Venatus practice file", text["iTXt"])
+
+    def test_filter_counts_for_the_demo(self):
+        chunks, _ = self.tool.parse(self.data)
+        self.assertEqual(self.tool.filter_counts(chunks), [8, 8, 8, 8, 8])
+
+    def test_pixels_decode_with_pillow(self):
+        import io
+        try:
+            from PIL import Image
+            import numpy as np
+        except ImportError:
+            self.skipTest("Pillow and numpy are not installed")
+        arr = np.asarray(Image.open(io.BytesIO(self.data)).convert("RGB"))
+        expected = np.frombuffer(b"".join(self.demo.pixel_rows()), dtype=np.uint8).reshape(40, 64, 3)
+        self.assertTrue((arr == expected).all())
+
+    def test_a_flipped_byte_is_reported_as_a_bad_crc(self):
+        broken = bytearray(self.data)
+        broken[33 + 8] ^= 1
+        r = self.run_tool(bytes(broken), "--quiet")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("gAMA", r.stdout)
+        self.assertIn("CRC BAD", r.stdout)
+
+    def test_truncation_is_reported(self):
+        r = self.run_tool(self.data[:-40], "--quiet")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("past the end of the file", r.stdout)
+        self.assertIn("no IEND", r.stdout)
+
+    def test_trailing_bytes_are_reported_but_are_not_an_error(self):
+        r = self.run_tool(self.data + b"EXTRA", "--quiet")
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("5 bytes starting at offset", r.stdout)
+
+    def test_wrong_signature_is_a_clean_error(self):
+        r = self.run_tool(b"\x89PNX\r\n\x1a\n" + self.data[8:])
+        self.assertEqual(r.returncode, 2)
+        self.assertNotIn("Traceback", r.stderr)
+
+    def test_missing_file_is_a_clean_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = run_script("pngchunks.py", "nothing.png", cwd=d)
+        self.assertEqual(r.returncode, 2)
+
+    def test_order_problems_are_found(self):
+        chunks, _ = self.tool.parse(self.data)
+        swapped = [chunks[1], chunks[0]] + chunks[2:]
+        self.assertIn("the first chunk is not IHDR", self.tool.check_order(swapped))
+        no_end = [c for c in chunks if c["type"] != "IEND"]
+        self.assertIn("no IEND chunk", self.tool.check_order(no_end))
+
+    def test_unknown_names_are_labelled_as_unknown_to_the_tool(self):
+        chunk = {"type": "xxXx", "data": b"", "length": 0}
+        self.assertIn("not in the list", self.tool.describe(chunk))
+
+    def test_inflate_limit_stops_a_decompression_bomb(self):
+        bomb = zlib.compress(b"\x00" * (2 * 1024 * 1024))
+        old = self.tool.MAX_INFLATE
+        self.tool.MAX_INFLATE = 1024
+        try:
+            with self.assertRaises(self.tool.PngError):
+                self.tool.inflate(bomb)
+        finally:
+            self.tool.MAX_INFLATE = old
+
+
+class GifDemoTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.demo = load_module("make_gif_demo")
+        cls.tool = load_module("gifscan")
+        cls.data = cls.demo.build()
+        cls.info = cls.tool.parse(cls.data)
+
+    def run_tool(self, data, *args):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "t.gif"), "wb") as handle:
+                handle.write(data)
+            return run_script("gifscan.py", "t.gif", *args, cwd=d)
+
+    def test_demo_is_reproducible(self):
+        self.assertEqual(self.demo.build(), self.demo.build())
+
+    def test_structure(self):
+        self.assertEqual(self.info["version"], "89a")
+        self.assertEqual((self.info["width"], self.info["height"]), (16, 16))
+        self.assertEqual(len(self.info["frames"]), 32)
+        self.assertEqual(len(self.info["global_palette"]), 48)
+        self.assertTrue(all(f["complete"] for f in self.info["frames"]))
+
+    def test_every_frame_decodes_to_the_expected_pixels(self):
+        for n, frame in enumerate(self.info["frames"]):
+            self.assertEqual(list(frame["pixels"]), self.demo.frame_pixels(n), n)
+
+    def test_pillow_agrees_with_the_hand_written_file(self):
+        try:
+            from PIL import Image, ImageSequence
+        except ImportError:
+            self.skipTest("Pillow is not installed")
+        import io
+        im = Image.open(io.BytesIO(self.data))
+        self.assertEqual(im.n_frames, 32)
+        for n, frame in enumerate(ImageSequence.Iterator(im)):
+            rgb = frame.convert("RGB")
+            got = [rgb.getpixel((x, y)) for y in range(16) for x in range(16)]
+            self.assertEqual(got, [self.demo.USED[v] for v in self.demo.frame_pixels(n)], n)
+
+    def test_unused_palette_entries_hold_the_first_word(self):
+        unused = dict(self.tool.unused_entries(self.info))
+        raw = b"".join(bytes(unused[i]) for i in (4, 5, 6))
+        self.assertTrue(raw.startswith(self.demo.WORD_PALETTE))
+        self.assertTrue(all(i not in unused for i in range(4)))
+
+    def test_delay_low_bits_spell_the_second_word(self):
+        bits = "".join(str(f["delay"] & 1) for f in self.info["frames"])
+        raw = bytes(int(bits[i:i + 8], 2) for i in range(0, len(bits), 8))
+        self.assertEqual(raw, self.demo.WORD_DELAYS)
+        self.assertEqual({f["delay"] for f in self.info["frames"]}, {10, 11})
+
+    def test_comment_and_trailer(self):
+        comments = [text for kind, text in self.info["events"] if kind == "comment"]
+        self.assertEqual(comments, [self.demo.WORD_COMMENT])
+        self.assertEqual(self.info["trailing"], self.demo.WORD_TRAILER)
+        self.assertEqual(self.data[self.info["trailer_offset"]], 0x3B)
+
+    def test_lzw_round_trip_with_code_size_growth(self):
+        import random
+        rng = random.Random(1)
+        for n, top in ((20000, 16), (5000, 4), (100000, 16)):
+            pixels = [rng.randrange(top) for _ in range(n)]
+            encoded = self.demo.lzw_encode(pixels, 4)
+            self.assertEqual(list(self.tool.lzw_decode(encoded, 4, n)), pixels)
+
+    def test_cli_output_names_all_four_places(self):
+        r = self.run_tool(self.data, "--delays")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for needle in ("LAN", "SPARROW", "read as bytes: PIER", "after the trailer: 10 bytes", "TAIL:HERON"):
+            self.assertIn(needle, r.stdout)
+
+    def test_truncated_file_is_a_clean_error(self):
+        r = self.run_tool(self.data[:500])
+        self.assertEqual(r.returncode, 2)
+        self.assertNotIn("Traceback", r.stderr)
+
+    def test_wrong_header_is_a_clean_error(self):
+        r = self.run_tool(b"PNG not a gif at all" + b"\x00" * 20)
+        self.assertEqual(r.returncode, 2)
+
+    def test_missing_trailer_is_reported(self):
+        cut = self.data[:self.info["trailer_offset"]]
+        r = self.run_tool(cut)
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("no GIF trailer", r.stdout)
+
+    def test_unknown_block_type_is_an_error(self):
+        broken = bytearray(self.data)
+        broken[13 + 48] = 0x99
+        r = self.run_tool(bytes(broken))
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("unknown block type", r.stderr)
+
+    def test_missing_file_is_a_clean_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = run_script("gifscan.py", "nothing.gif", cwd=d)
+        self.assertEqual(r.returncode, 2)
+
+
 def argparse_ns(**kwargs):
     import argparse
     return argparse.Namespace(**kwargs)
