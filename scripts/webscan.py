@@ -7,6 +7,7 @@ import re
 import sys
 from html.parser import HTMLParser
 from pathlib import Path
+from urllib.parse import unquote
 
 # Each pattern is tried against CSS declarations with the spaces removed.
 HIDING = [
@@ -16,17 +17,26 @@ HIDING = [
     ("zero font size", r"font-size:0(?:px|em|rem|pt|%)?(?![.\d])"),
     ("moved far away", r"(?:left|top|text-indent|margin-left):-\d{3,}"),
     ("transparent ink", r"(?:color|fill):transparent"),
+    ("clipped away", r"(?:clip:rect\(0(?:px)?,?0(?:px)?,?0(?:px)?,?0(?:px)?\)"
+                     r"|clip-path:inset\((?:50|100)%\))"),
 ]
-CSS_DATA_URI = r"url\(\s*[\"']?(data:[^,\"')]*),([^\"')]*)"
+CSS_COMMENT = r"/\*(.*?)(?:\*/|\Z)"
+# url(...) with a data URI in double quotes, single quotes or none.
+CSS_DATA_URI = r"""url\(\s*(?:"(data:[^"]*)(?:"|\Z)|'(data:[^']*)(?:'|\Z)|(data:[^)\s]*))"""
 VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link",
         "meta", "source", "track", "wbr"}
 SVG_NOTES = {"title", "desc", "metadata", "text"}
 
 
 def hiding_reasons(declarations):
+    declarations = re.sub(CSS_COMMENT, " ", declarations, flags=re.S)
     packed = re.sub(r"\s+", "", declarations.lower())
-    return [label for label, pattern in HIDING
-            if re.search(r"(?<![\w-])" + pattern, packed)]
+    reasons = [label for label, pattern in HIDING
+               if re.search(r"(?<![\w-])" + pattern, packed)]
+    flat = re.search(r"(?<![\w-])(?:width|height):0(?:px)?(?![.\d])", packed)
+    if flat and "overflow:hidden" in packed:
+        reasons.append("zero size box")
+    return reasons
 
 
 def decode_base64(value):
@@ -37,12 +47,21 @@ def decode_base64(value):
         text = base64.b64decode(value, validate=True).decode("utf-8")
     except (binascii.Error, ValueError):
         return None
-    return text if text.isprintable() else None
+    return text if all(c.isprintable() or c in "\r\n\t" for c in text) else None
 
 
 def describe_data_uri(head, body):
     """Show the text inside a data URI, or just its type and size."""
+    if not head.lower().endswith(";base64"):
+        return unquote(body)
     return decode_base64(body) or f"{head}, {len(body)} characters"
+
+
+def css_data_uris(css):
+    """Yield (position, head, body) for each data URI in some CSS."""
+    for match in re.finditer(CSS_DATA_URI, css):
+        head, _, body = (match[1] or match[2] or match[3]).partition(",")
+        yield match.start(), head, body
 
 
 def line_finder(text, first_line=1):
@@ -53,14 +72,15 @@ def line_finder(text, first_line=1):
 
 def scan_css(css, first_line, report):
     """Report comments and hiding rules. Return the selectors that hide."""
+    # SVG files often wrap their CSS in CDATA markers. Blank them out.
+    css = re.sub(r"<!\[CDATA\[|\]\]>", lambda m: " " * len(m[0]), css)
     line_of = line_finder(css, first_line)
-    for match in re.finditer(r"/\*(.*?)(?:\*/|\Z)", css, re.S):
+    for match in re.finditer(CSS_COMMENT, css, re.S):
         report(line_of(match.start()), "CSS comment", match[1])
     # Blank out comments but keep the line numbers.
-    bare = re.sub(r"/\*.*?(?:\*/|\Z)", lambda m: re.sub(r"[^\n]", " ", m[0]),
-                  css, flags=re.S)
-    for match in re.finditer(CSS_DATA_URI, bare):
-        report(line_of(match.start()), "data URI in CSS", describe_data_uri(match[1], match[2]))
+    bare = re.sub(CSS_COMMENT, lambda m: re.sub(r"[^\n]", " ", m[0]), css, flags=re.S)
+    for position, head, body in css_data_uris(bare):
+        report(line_of(position), "data URI in CSS", describe_data_uri(head, body))
     hidden = {}
     # A selector starts after a brace or semicolon, which keeps this quick.
     for match in re.finditer(r"(?:^|(?<=[{};]))([^{};]+)\{([^{}]*)\}", bare):
@@ -68,8 +88,20 @@ def scan_css(css, first_line, report):
         for reason in hiding_reasons(match[2]):
             report(line_of(match.start(2)), f"CSS rule, {reason}", selector)
             for single in selector.split(","):
-                hidden[single.strip()] = reason
+                # Tag names ignore case. Class and id names do not.
+                name = re.sub(r"^[A-Za-z][\w-]*", lambda m: m[0].lower(), single.strip())
+                hidden[name] = reason
     return hidden
+
+
+def drawing_area(attributes):
+    """The part of an SVG that is shown: its viewBox, or else its size."""
+    numbers = re.findall(r"-?\d+(?:\.\d+)?", attributes.get("viewbox", ""))
+    if len(numbers) == 4:
+        return [float(number) for number in numbers]
+    sizes = [re.fullmatch(r"\s*(\d+(?:\.\d+)?)(?:px)?\s*", attributes.get(name, ""))
+             for name in ("width", "height")]
+    return [0.0, 0.0, float(sizes[0][1]), float(sizes[1][1])] if all(sizes) else None
 
 
 class Scanner(HTMLParser):
@@ -78,8 +110,7 @@ class Scanner(HTMLParser):
         self.report = report
         self.hidden_selectors = hidden_selectors
         self.stack = []  # open elements: (tag, label, line, collected text)
-        self.svg_depth = 0
-        self.view_box = None
+        self.view_boxes = []  # one entry for each open <svg>
 
     def handle_comment(self, data):
         self.report(self.getpos()[0], "comment", data)
@@ -88,11 +119,10 @@ class Scanner(HTMLParser):
         line = self.getpos()[0]
         attributes = {name: value or "" for name, value in attrs}
         if tag == "svg":
-            self.svg_depth += 1
-            numbers = re.findall(r"-?\d+(?:\.\d+)?", attributes.get("viewbox", ""))
-            self.view_box = [float(n) for n in numbers] if len(numbers) == 4 else None
+            self.view_boxes.append(drawing_area(attributes))
 
-        declarations = attributes.get("style", "")
+        style = attributes.get("style", "")
+        declarations = style
         for name in ("display", "visibility", "opacity", "fill-opacity", "font-size", "fill"):
             if name in attributes:
                 declarations += f";{name}:{attributes[name]}"
@@ -105,13 +135,15 @@ class Scanner(HTMLParser):
             names += ["#" + attributes["id"], f"{tag}#{attributes['id']}"]
         reasons += [self.hidden_selectors[n] for n in names if n in self.hidden_selectors]
         if tag == "text" and self.outside(attributes):
-            reasons.append("starts outside the viewBox")
+            reasons.append("starts outside the picture")
 
-        for match in re.finditer(CSS_DATA_URI, attributes.get("style", "")):
-            self.report(line, "data URI in style", describe_data_uri(match[1], match[2]))
+        for match in re.finditer(CSS_COMMENT, style, re.S):
+            self.report(line, "CSS comment in style", match[1])
+        for _, head, body in css_data_uris(style):
+            self.report(line, "data URI in style", describe_data_uri(head, body))
         for name, value in attributes.items():
-            if name.startswith("data-") and decode_base64(value):
-                self.report(line, f"base64 in {name}", decode_base64(value))
+            if name.startswith("data-") and (text := decode_base64(value)):
+                self.report(line, f"base64 in {name}", text)
             if value.startswith("data:"):
                 head, _, body = value.partition(",")
                 self.report(line, f"data URI in {name}", describe_data_uri(head, body))
@@ -119,19 +151,19 @@ class Scanner(HTMLParser):
         label = None
         if reasons:
             label = f"hidden <{tag}>, " + ", ".join(dict.fromkeys(reasons))
-        elif self.svg_depth and tag in SVG_NOTES:
+        elif self.view_boxes and tag in SVG_NOTES:
             label = f"SVG <{tag}>"
         if tag not in VOID:
             self.stack.append((tag, label, line, []))
 
     def outside(self, attributes):
-        if not self.view_box:
+        if not self.view_boxes or not self.view_boxes[-1]:
             return False
         try:
             x, y = float(attributes.get("x", 0)), float(attributes.get("y", 0))
         except ValueError:
             return False
-        left, top, width, height = self.view_box
+        left, top, width, height = self.view_boxes[-1]
         return not (left <= x <= left + width and top <= y <= top + height)
 
     def handle_data(self, data):
@@ -152,7 +184,7 @@ class Scanner(HTMLParser):
         if label and "".join(text).strip():
             self.report(line, label, "".join(text))
         if tag == "svg":
-            self.svg_depth -= 1
+            self.view_boxes.pop()
         return tag
 
     def finish(self):
@@ -164,15 +196,18 @@ class Scanner(HTMLParser):
 def trailing_whitespace(text):
     """Return (number of lines, decoded guesses) for spaces and tabs at line ends."""
     tails = [line[len(line.rstrip(" \t")):] for line in text.split("\n") if line.strip()]
-    marks = "".join(tails)
+    # Read everything, then only the lines holding whole bytes, which
+    # skips a stray space or two left on some other line.
+    streams = ["".join(tails), "".join(t for t in tails if len(t) % 8 == 0)]
     guesses = []
-    for zero, one in ((" ", "\t"), ("\t", " ")):
-        bits = "".join("1" if mark == one else "0" for mark in marks)
-        raw = bytes(int(bits[i:i + 8], 2) for i in range(0, len(bits) - 7, 8))
-        if raw and all(32 <= byte < 127 for byte in raw):
-            name = "space=0 tab=1" if zero == " " else "tab=0 space=1"
-            guesses.append((name, raw.decode()))
-    return sum(1 for tail in tails if tail), guesses
+    for marks in dict.fromkeys(streams):
+        for zero, one in ((" ", "\t"), ("\t", " ")):
+            bits = "".join("1" if mark == one else "0" for mark in marks)
+            raw = bytes(int(bits[i:i + 8], 2) for i in range(0, len(bits) - 7, 8))
+            if raw and all(32 <= byte < 127 for byte in raw):
+                name = "space=0 tab=1" if zero == " " else "tab=0 space=1"
+                guesses.append((name, raw.decode()))
+    return sum(1 for tail in tails if tail), list(dict.fromkeys(guesses))
 
 
 def scan_text(text, suffix):
@@ -192,7 +227,7 @@ def scan_text(text, suffix):
             hidden.update(scan_css(match[1], page_line(match.start(1)), report))
         for match in re.finditer(r"<script\b[^>]*>(.*?)</script>", text, re.S | re.I):
             line_of = line_finder(match[1], page_line(match.start(1)))
-            pattern = r"/\*(.*?)(?:\*/|\Z)|^[ \t]*//([^\n]*)"
+            pattern = CSS_COMMENT + r"|^[ \t]*//([^\n]*)"
             for note in re.finditer(pattern, match[1], re.S | re.M):
                 report(line_of(note.start()), "script comment", note[1] or note[2] or "")
         scanner = Scanner(report, hidden)

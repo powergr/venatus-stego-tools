@@ -45,6 +45,8 @@ def add_trailing_space(text, secret):
     """Hide one byte at the end of each line: a space is 0 and a tab is 1."""
     lines = text.split("\n")
     carriers = [number for number, line in enumerate(lines) if line.strip()]
+    if len(secret.encode()) > len(carriers):
+        raise ValueError("the secret needs one non-blank line for each byte")
     for number, byte in zip(carriers, secret.encode()):
         lines[number] += "".join("\t" if bit == "1" else " " for bit in f"{byte:08b}")
     return "\n".join(lines)

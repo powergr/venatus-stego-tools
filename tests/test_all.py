@@ -13,9 +13,11 @@ import importlib.util
 import io
 import json
 import lzma
+import math
 import os
 import plistlib
 import re
+import shutil
 import sqlite3
 import struct
 import subprocess
@@ -23,6 +25,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+import unittest.mock
 import wave
 import zipfile
 import zlib
@@ -966,6 +969,43 @@ class WebScanTests(unittest.TestCase):
         self.assertIn("hidden word", self.values('<p style="background:url(%s)">x</p>' % uri))
         self.assertIn("hidden word", self.values('a{background:url("%s")}' % uri, ".css"))
 
+    def test_css_wrapped_in_cdata_and_upper_case_tags(self):
+        svg = "<svg><style><![CDATA[ .a{display:none} ]]></style><text class='a'>word</text></svg>"
+        self.assertIn(("hidden <text>, display:none", "word"),
+                      [item[1:] for item in self.m.scan_text(svg, ".svg")])
+        self.assertIn("word", self.values("<style>P{display:none}</style><p>word</p>"))
+
+    def test_comment_in_a_style_attribute_is_not_a_hiding_rule(self):
+        found = self.m.scan_text('<p style="/* display: none */ color: black">seen</p>', ".html")
+        self.assertEqual(found, [(1, "CSS comment in style", "display: none")])
+
+    def test_stray_spaces_do_not_spoil_the_whitespace_message(self):
+        demo = load_module("make_webdemo")
+        text = "first  \n" + demo.add_trailing_space("a\nb\nc\nd", "FERN")
+        self.assertIn("FERN", self.values(text))
+        with self.assertRaises(ValueError):
+            demo.add_trailing_space("a\nb", "FERN")
+
+    def test_multi_line_and_plain_text_payloads(self):
+        self.assertIn("line one line two", self.values('<p data-x="bGluZSBvbmUKbGluZSB0d28=">x</p>'))
+        self.assertIn("Word is SECRET", self.values('<img src="data:text/plain,Word%20is%20SECRET">'))
+        css = """a{background:url('data:image/svg+xml,<svg xmlns="x"><text>Secret</text></svg>')}"""
+        self.assertIn('<svg xmlns="x"><text>Secret</text></svg>', self.values(css, ".css"))
+
+    def test_drawing_area_for_nested_and_unsized_svg(self):
+        nested = ('<svg viewBox="0 0 100 100"><svg viewBox="0 0 10 10"></svg>'
+                  '<text x="50" y="50">visible</text></svg>')
+        self.assertEqual([k for _, k, _ in self.m.scan_text(nested, ".svg")], ["SVG <text>"])
+        sized = '<svg width="100" height="100"><text x="50" y="500">gone</text></svg>'
+        self.assertIn("outside", self.m.scan_text(sized, ".svg")[0][1])
+
+    def test_clipped_and_zero_size_boxes(self):
+        for css in ("clip: rect(0, 0, 0, 0)", "clip: rect(0 0 0 0)", "clip-path: inset(50%)",
+                    "height: 0; overflow: hidden"):
+            self.assertEqual(len(self.m.hiding_reasons(css)), 1, css)
+        for css in ("clip-path: inset(5%)", "line-height: 0; overflow: hidden", "width: 0.5em; overflow: hidden"):
+            self.assertEqual(self.m.hiding_reasons(css), [], css)
+
     def test_broken_input_does_not_crash(self):
         for text in ("<!--", "/*", "<svg viewBox='x'><text x='a'>t", "</p></p>", "<style>a{", "\x00\x1b[2J"):
             for suffix in (".html", ".svg", ".css"):
@@ -978,6 +1018,148 @@ class WebScanTests(unittest.TestCase):
             result = run_script("webscan.py", "x.html", cwd=d)
         self.assertNotIn("\x1b", result.stdout)
         self.assertIn("clear", result.stdout)
+
+
+class CtfDemoTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.m = load_module("make_ctf_demo")
+        cls.tm = load_module("trailing_bytes")
+
+    def test_output_is_reproducible(self):
+        self.assertEqual(self.m.build(), self.m.build())
+
+    def test_png_structure_and_crcs_are_valid(self):
+        data = self.m.build()
+        self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
+        pos, kinds = 8, []
+        while pos < len(data):
+            length, kind = struct.unpack(">I4s", data[pos:pos + 8])
+            body = data[pos + 4:pos + 8 + length]
+            (crc,) = struct.unpack(">I", data[pos + 8 + length:pos + 12 + length])
+            self.assertEqual(crc, zlib.crc32(body), kind)
+            kinds.append(kind)
+            pos += 12 + length
+            if kind == b"IEND":
+                break
+        self.assertEqual(kinds, [b"IHDR", b"tEXt", b"IDAT", b"IEND"])
+        self.assertEqual(self.tm.png_end(data), pos)
+
+    def test_trailing_data_decodes_to_the_flag(self):
+        data = self.m.build()
+        extra = data[self.tm.png_end(data):]
+        self.assertEqual(extra[:3], b"\x1f\x8b\x08")
+        text = gzip.decompress(extra).decode("ascii")
+        self.assertEqual(bytes.fromhex(text.splitlines()[1]).decode("ascii"), self.m.FLAG)
+
+    def test_pixels_hold_nothing(self):
+        data = self.m.build()
+        start = data.index(b"IDAT") + 4
+        (length,) = struct.unpack(">I", data[start - 8:start - 4])
+        rows = zlib.decompress(data[start:start + length])
+        stride = 1 + 3 * self.m.WIDTH
+        self.assertEqual(len(rows), stride * self.m.HEIGHT)
+        self.assertNotIn(b"PRACTICE", rows)
+
+    def test_command_line_default_name(self):
+        with tempfile.TemporaryDirectory() as d:
+            result = run_script("make_ctf_demo.py", cwd=d)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with open(os.path.join(d, "challenge.png"), "rb") as f:
+                self.assertEqual(f.read(), self.m.build())
+            check = run_script("trailing_bytes.py", "challenge.png", cwd=d)
+            self.assertEqual(check.returncode, 1)
+            self.assertIn("98 trailing bytes", check.stdout)
+
+
+@unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg and ffprobe are not installed")
+class AvDemoTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.m = load_module("make_av_demo")
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.path = cls.m.build(os.path.join(cls.tmp.name, "av_demo.mkv"))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def probe(self, *args):
+        result = subprocess.run(["ffprobe", "-v", "error", *args, self.path],
+                                capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def ffmpeg_bytes(self, *args):
+        result = subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", self.path, *args],
+                                capture_output=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+        return result.stdout
+
+    def test_stream_layout(self):
+        out = self.probe("-show_entries", "stream=codec_type", "-of", "csv=p=0")
+        self.assertEqual(out.split(), ["video", "audio", "audio", "subtitle", "attachment"])
+
+    def test_frame_count_and_odd_frame(self):
+        count = self.probe("-count_frames", "-select_streams", "v:0",
+                           "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0")
+        self.assertEqual(int(count), self.m.FPS * self.m.SECONDS)
+
+        def mean(n):
+            raw = self.ffmpeg_bytes("-vf", f"select=eq(n\\,{n})", "-frames:v", "1",
+                                    "-f", "rawvideo", "-pix_fmt", "rgb24", "-")
+            self.assertEqual(len(raw), self.m.W * self.m.H * 3)
+            return sum(raw) / len(raw)
+
+        self.assertLess(mean(self.m.ODD_FRAME), 60)
+        self.assertGreater(mean(self.m.ODD_FRAME - 1), 80)
+        self.assertGreater(mean(self.m.ODD_FRAME + 1), 80)
+
+    def test_chapter_and_comment(self):
+        self.assertIn(self.m.CHAPTER_WORD, self.probe("-show_chapters", "-show_entries", "chapter_tags=title",
+                                                      "-of", "csv=p=0"))
+        self.assertIn("Practice file", self.probe("-show_entries", "format_tags=comment", "-of", "csv=p=0"))
+
+    def test_subtitle_cue_and_attachment(self):
+        subs = self.ffmpeg_bytes("-map", "0:s:0", "-f", "srt", "-").decode("utf-8")
+        self.assertIn(self.m.SUBTITLE_WORD, subs.splitlines())
+        with tempfile.TemporaryDirectory() as d:
+            subprocess.run(["ffmpeg", "-v", "error", "-dump_attachment:t", "", "-i", self.path],
+                           cwd=d, capture_output=True, timeout=120)
+            with open(os.path.join(d, "notes.txt"), encoding="utf-8") as f:
+                self.assertIn(self.m.ATTACHMENT_WORD, f.read())
+
+    def test_second_audio_track_holds_the_keypad_digits(self):
+        raw = self.ffmpeg_bytes("-map", "0:a:1", "-f", "s16le", "-ar", "8000", "-ac", "1", "-")
+        samples = struct.unpack("<%dh" % (len(raw) // 2), raw)
+        rate, step = 8000, 160
+        low, high = (697, 770, 852, 941), (1209, 1336, 1477, 1633)
+        keys = ("123A", "456B", "789C", "*0#D")
+
+        def power(block, freq):
+            k = 2 * math.cos(2 * math.pi * freq / rate)
+            s1 = s2 = 0.0
+            for x in block:
+                s1, s2 = x + k * s1 - s2, s1
+            return s1 * s1 + s2 * s2 - k * s1 * s2
+
+        found, last = [], None
+        for i in range(0, len(samples) - step, step):
+            block = [v / 32768 for v in samples[i:i + step]]
+            if sum(v * v for v in block) / step < 0.01:
+                last = None
+                continue
+            key = keys[max(range(4), key=lambda j: power(block, low[j]))][
+                max(range(4), key=lambda j: power(block, high[j]))]
+            if key != last:
+                found.append(key)
+            last = key
+        self.assertEqual("".join(found), self.m.DTMF_DIGITS)
+
+    def test_missing_ffmpeg_is_a_clear_error(self):
+        with unittest.mock.patch.object(self.m.shutil, "which", return_value=None):
+            with self.assertRaises(RuntimeError):
+                self.m.build("never_written.mkv")
 
 
 if __name__ == "__main__":
