@@ -1570,9 +1570,291 @@ class GifDemoTests(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
 
 
+class WavLsbTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tool = load_module("wavlsb")
+        cls.demo = load_module("make_wav_demo")
+        cls.samples = cls.demo.samples()
+
+    def test_demo_shape_and_silence(self):
+        rate = self.demo.RATE
+        self.assertEqual(len(self.samples), 6 * rate)
+        self.assertTrue(all(v == 0 for v in self.samples[int(1.5 * rate):int(2.5 * rate)]))
+
+    def test_round_trip_every_depth_and_mode(self):
+        for bits in (1, 2, 3, 4):
+            for mode in ("sequential", "keyed"):
+                out = self.tool.embed(self.samples, b"practice", bits, mode, 7)
+                self.assertEqual(self.tool.extract(out, bits, mode, 7), b"practice")
+                changed, largest, _ = self.tool.compare(self.samples, out)
+                self.assertGreater(changed, 0)
+                self.assertLess(largest, 2 ** bits)
+
+    def test_capacity_limit(self):
+        small = self.samples[:80]
+        self.assertEqual(self.tool.capacity(len(small), 1), 6)
+        self.tool.embed(small, b"123456")
+        with self.assertRaises(ValueError):
+            self.tool.embed(small, b"1234567")
+
+    def test_clean_file_is_rejected(self):
+        with self.assertRaises(ValueError):
+            self.tool.extract(self.samples)
+
+    def test_silence_shows_the_marks(self):
+        rate = self.demo.RATE
+        out = self.tool.embed(self.samples, b"x" * 20000)
+        clean = self.tool.window_stats(self.samples, rate // 2)
+        dirty = self.tool.window_stats(out, rate // 2)
+        self.assertEqual(clean[3][1], 0)
+        self.assertEqual(dirty[3][1], 1)
+        self.assertGreater(dirty[3][2], 0.2)
+        self.assertEqual(dirty[9][1], 0)
+
+    def test_command_line(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.demo.build(os.path.join(d, "in.wav"))
+            result = run_script("wavlsb.py", "embed", "in.wav", "out.wav", "hello there", cwd=d)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(run_script("wavlsb.py", "extract", "out.wav", cwd=d).stdout.strip(), "hello there")
+            self.assertEqual(run_script("wavlsb.py", "extract", "in.wav", cwd=d).returncode, 1)
+
+
+class JpegMetaTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        try:
+            cls.demo = load_module("make_meta_demo")
+        except ImportError:
+            raise unittest.SkipTest("Pillow is not installed")
+        cls.tool = load_module("jpegmeta")
+        cls.data = cls.demo.build()
+
+    def test_demo_is_reproducible(self):
+        self.assertEqual(self.demo.build(), self.data)
+
+    def test_every_note_is_found(self):
+        rows, thumbnail, trailing = self.tool.inspect(self.data)
+        text = "\n".join(v for r in rows for v in r["values"])
+        for note in (self.demo.NOTE_EXIF, self.demo.NOTE_XMP, self.demo.NOTE_IPTC, self.demo.KEYWORD_IPTC,
+                     self.demo.NOTE_ICC, self.demo.NOTE_COM):
+            self.assertIn(note, text)
+        self.assertEqual(trailing, 0)
+        self.assertEqual(thumbnail[:2], b"\xff\xd8")
+
+    def test_icc_note_is_not_plain_ascii(self):
+        self.assertNotIn(self.demo.NOTE_ICC.encode(), self.data)
+        self.assertIn(self.demo.NOTE_ICC.encode("utf-16-be"), self.data)
+
+    def test_trailing_bytes_and_bad_input(self):
+        self.assertEqual(self.tool.inspect(self.data + b"extra")[2], 5)
+        with self.assertRaises(ValueError):
+            self.tool.inspect(b"not a jpeg")
+        with self.assertRaises(ValueError):
+            self.tool.inspect(self.data[:30])
+
+    def test_command_line_saves_thumbnail(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "m.jpg"), "wb") as handle:
+                handle.write(self.data)
+            result = run_script("jpegmeta.py", "m.jpg", "--thumbnail", "t.jpg", cwd=d)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(os.path.exists(os.path.join(d, "t.jpg")))
+
+
+class DnsScanTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.demo = load_module("make_dns_demo")
+        cls.tool = load_module("dnsscan")
+        cls.data = cls.demo.build()
+        cls.rows = cls.tool.read_queries(cls.data)
+        cls.summary = {r["domain"]: r for r in cls.tool.summarise(cls.rows)}
+
+    def test_demo_is_reproducible(self):
+        self.assertEqual(self.demo.build(), self.data)
+        self.assertEqual(len(self.rows), 379)
+
+    def test_tunnel_names_are_valid_and_reversible(self):
+        import base64
+        names = self.demo.tunnel_names(self.demo.secret_text())
+        self.assertTrue(all(len(part) <= 63 for n in names for part in n.split(".")))
+        text = "".join(n.split(".")[1] for n in names).upper()
+        text += "=" * (-len(text) % 8)
+        self.assertEqual(zlib.decompress(base64.b32decode(text)), self.demo.secret_text())
+
+    def test_measurements(self):
+        tunnel, cdn = self.summary["sync-status.example"], self.summary["fastcdn.example"]
+        self.assertEqual((tunnel["queries"], tunnel["unique"], tunnel["types"]["TXT"]), (19, 19, 19))
+        self.assertEqual(self.tool.flags(tunnel, 20, 30, 3.5), ["long", "random-looking"])
+        self.assertEqual(self.tool.flags(cdn, 20, 30, 3.5), ["many-names", "long", "random-looking"])
+        self.assertIn("mostly-TXT/NULL", self.tool.flags(tunnel, 15, 30, 3.5))
+        self.assertEqual(self.tool.flags(self.summary["shop.example"], 20, 30, 3.5), [])
+
+    def test_bad_input(self):
+        for bad in (b"", b"\x0a\x0d\x0d\x0a" + bytes(40), self.data[:60]):
+            with self.assertRaises(ValueError):
+                self.tool.read_queries(bad)
+
+
+class RepairFileTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        try:
+            cls.demo = load_module("make_broken_demo")
+        except ImportError:
+            raise unittest.SkipTest("Pillow is not installed")
+        cls.tool = load_module("repairfile")
+        cls.files = cls.demo.build()
+
+    def test_png_signature_and_size(self):
+        for name in ("nosig.png", "wrongsize.png"):
+            fixed, notes = self.tool.fix_png(self.files[name])
+            self.assertEqual(fixed, self.files["scene.png"], name)
+            self.assertEqual(len(notes), 1)
+
+    def test_png_rows(self):
+        fixed, rows, height = self.tool.salvage_rows(self.files["cut.png"])
+        self.assertEqual(height, 200)
+        self.assertTrue(0 < rows < 200)
+        self.assertEqual(self.tool.fix_png(fixed)[1], [])
+
+    def test_jpeg_start(self):
+        fixed, start = self.tool.fix_jpeg(self.files["nohead.jpg"])
+        self.assertEqual((fixed, start), (self.files["scene.jpg"], 20))
+        with self.assertRaises(ValueError):
+            self.tool.fix_jpeg(self.files["scene.jpg"])
+
+    def test_jpeg_picks_the_picture_not_the_thumbnail(self):
+        from PIL import Image
+        good = load_module("make_meta_demo").build()
+        fixed, _ = self.tool.fix_jpeg(bytes(20) + good[20:])
+        self.assertEqual(Image.open(io.BytesIO(fixed)).size, (400, 300))
+        with self.assertRaises(ValueError):
+            self.tool.fix_jpeg(good)
+
+    def test_jpeg_rgb_colours_survive(self):
+        from PIL import Image
+        out = io.BytesIO()
+        Image.open(io.BytesIO(self.files["scene.png"])).save(out, "JPEG", keep_rgb=True, quality=90)
+        good = out.getvalue()
+        # 18 bytes: the start marker and the Adobe segment, but not the first table
+        fixed, _ = self.tool.fix_jpeg(bytes(18) + good[18:])
+        self.assertEqual(Image.open(io.BytesIO(fixed)).tobytes(), Image.open(io.BytesIO(good)).tobytes())
+
+    def test_jpeg_refuses_when_a_needed_table_is_gone(self):
+        with self.assertRaises(ValueError):
+            self.tool.fix_jpeg(bytes(40) + self.files["scene.jpg"][40:])
+
+    def test_zip_stored_entry_with_late_size_is_not_saved_empty(self):
+        class Pipe(io.RawIOBase):
+            def __init__(self):
+                self.data = bytearray()
+
+            def writable(self):
+                return True
+
+            def write(self, chunk):
+                self.data += chunk
+                return len(chunk)
+
+        pipe = Pipe()
+        with zipfile.ZipFile(pipe, "w") as z:
+            z.writestr(zipfile.ZipInfo("stored.txt"), b"hello", compress_type=zipfile.ZIP_STORED)
+            z.writestr(zipfile.ZipInfo("packed.txt"), b"hello " * 20, compress_type=zipfile.ZIP_DEFLATED)
+        found = {n: c for _, n, c, _ in self.tool.zip_entries(bytes(pipe.data))}
+        self.assertIsNone(found["stored.txt"])
+        self.assertEqual(found["packed.txt"], b"hello " * 20)
+
+    def test_zip_without_directory(self):
+        found = {n: c for _, n, c, _ in self.tool.zip_entries(self.files["nodir.zip"])}
+        self.assertEqual(found, {n: t.encode() for n, t in self.demo.FILES})
+
+    def test_zip_damaged_signature(self):
+        data, restored = self.tool.fix_local_signatures(self.files["badsig.zip"])
+        self.assertEqual(restored, [0])
+        self.assertEqual(data, self.files["notes.zip"])
+
+    def test_unsafe_names_are_refused(self):
+        for name in ("../up.txt", "a/../../b", "C:/x", "", "..\\up"):
+            self.assertIsNone(self.tool.safe_path("out", name), name)
+        self.assertEqual(self.tool.safe_path("out", "/abs/x"), os.path.join("out", "abs", "x"))
+
+    def test_command_line_refuses_to_overwrite_input(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "a.png"), "wb") as handle:
+                handle.write(self.files["nosig.png"])
+            self.assertEqual(run_script("repairfile.py", "png", "a.png", "a.png", cwd=d).returncode, 2)
+            self.assertEqual(run_script("repairfile.py", "png", "a.png", "b.png", cwd=d).returncode, 0)
+
+
 def argparse_ns(**kwargs):
     import argparse
     return argparse.Namespace(**kwargs)
+
+
+def mp3_frame(lengths=(0, 0), private=0):
+    """One silent MPEG-1 Layer III mono frame at 128 kbit/s with the given part2_3_length values."""
+    side = 0
+    for i, value in enumerate(lengths):
+        side |= value << (17 * 8 - (9 + 5 + 4) - i * 59 - 12)
+    header = bytes([0xFF, 0xFB, 0x90 | private, 0xC0])
+    return (header + side.to_bytes(17, "big")).ljust(417, b"\x00")
+
+
+class Mp3FramesTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tool = load_module("mp3frames")
+
+    def test_frames_side_info_and_private_bits(self):
+        word = "Hi"
+        bits = [ord(c) >> (7 - i) & 1 for c in word for i in range(8)]
+        data = b"".join(mp3_frame((1000 + n, 2001), bit) for n, bit in enumerate(bits))
+        parsed = self.tool.parse(data)
+        self.assertEqual(len(parsed["frames"]), 16)
+        self.assertEqual(parsed["gaps"], [])
+        self.assertEqual(self.tool.audio_lengths(data, parsed)[:4], [1000, 2001, 1001, 2001])
+        self.assertEqual(self.tool.header_bits(data, parsed["frames"], "private")[1], b"Hi")
+
+    def test_tags_padding_and_appended_bytes(self):
+        body = b"TIT2" + (4).to_bytes(4, "big") + b"\x00\x00\x00abc" + b"\x00" * 8 + b"hidden" + b"\x00" * 4
+        tag = b"ID3\x03\x00\x00" + bytes([0, 0, 0, len(body)]) + body
+        v1 = b"TAG" + b"name".ljust(125, b"\x00")
+        data = tag + mp3_frame() * 3 + b"tail words" + v1
+        parsed = self.tool.parse(data)
+        self.assertEqual(parsed["tags"][0]["frames"], [("TIT2", b"\x00abc")])
+        self.assertIn(b"hidden", parsed["tags"][0]["padding"])
+        self.assertEqual(len(parsed["frames"]), 3)
+        self.assertEqual([data[a:b] for a, b in parsed["gaps"]], [b"tail words"])
+        self.assertIsNotNone(parsed["id3v1"])
+        lines = []
+        self.tool.report(data, parsed, lines.append)
+        self.assertIn("NOT all zero: ", "\n".join(lines))
+
+    def test_junk_input_does_not_crash(self):
+        import random
+        for junk in (b"", b"ID3", b"\xff\xfb", random.Random(5).randbytes(20000), mp3_frame()[:100]):
+            self.tool.report(junk, self.tool.parse(junk), lambda line: None)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg is not installed")
+    def test_practice_file(self):
+        demo = load_module("make_mp3_demo")
+        try:
+            data = demo.build()
+        except subprocess.CalledProcessError:
+            self.skipTest("this ffmpeg build has no libmp3lame")
+        parsed = self.tool.parse(data)
+        tag = parsed["tags"][0]
+        notes = {name: self.tool.describe_frame(name, body) for name, body in tag["frames"]}
+        self.assertEqual(notes["COMM"], demo.NOTE_COMMENT)
+        self.assertIn(demo.NOTE_CUSTOM, notes["TXXX"])
+        self.assertIn(demo.NOTE_PADDING.encode(), tag["padding"])
+        _, packed = self.tool.header_bits(data, parsed["frames"], "private")
+        self.assertEqual(packed.rstrip(b"\x00"), demo.NOTE_PRIVATE.encode())
+        self.assertEqual([data[a:b] for a, b in parsed["gaps"]], [demo.NOTE_TAIL.encode()])
+        self.assertIn(demo.NOTE_V1.encode(), parsed["id3v1"])
 
 
 if __name__ == "__main__":
